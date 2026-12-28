@@ -98,3 +98,35 @@ Each claim carries its evidence: `proved`, `checked` or `unresolved`. Expression
 - Applicability was not exercised: nothing in tic-tac-toe is partial.
 - Priority is a bare number with one scope. Named orderings and scoping are open.
 - `Grid`, `Set`, `List`, `Count` and `Settings` are names without definitions.
+
+## 2026-12-20 — An interpreter for the finite fragment
+
+### Agreed direction
+
+The user accepted the proposed order of work: make the specification run, then take on proof beyond enumeration, then try a second domain, and leave realization until the checker's reach is known. The host language is Python for now. The user expects to move to Rust later and may eventually use March, which is not yet far enough along.
+
+The user did not comment on the individual decisions of 2026-12-19. They remain proposals.
+
+### What was built
+
+`llment/` is an interpreter and checker. It reads the `spec` blocks of [the tic-tac-toe document](examples/tic-tac-toe.md), runs its examples and settles its claims by enumeration, with a verdict of `proved`, `checked`, `unresolved` or `failed` for each. `explain` traces one example to the rules and changes that produced it; `effect` shows how a view's rules combine over every circumstance, and the set effect of one rule. It reproduces the counts of the earlier hand model, which is kept as an independent check.
+
+### Working proposals
+
+The document now numbers fifteen decisions. Those added or changed by making the notation formal:
+
+- Types are sets of values, and a derived fact applies wherever its concept's values do.
+- A claim in a data concept holds of every value of it. A claim on a transition holds for every input and must say which outcome it concerns: mentioning `output` in a rejected case is a failure, not a pass.
+- Distinct writes, well-typed outputs and preservation of validity are obligations on every transition, settled without being stated.
+- A system concept names an initial state and transitions, which gives `reachable` a meaning.
+- `requires` states what a concept assumes of its inputs.
+- `within` contributes rules or other entries to a concept from elsewhere.
+- Contributions at one priority must never apply together or must agree, even where a higher priority overrides both.
+
+Notation: structure is indentation, read according to the enclosing section, and is not YAML. Binders (`every`, `some`, `no`, `count`, `those`) take `x in D: body` and run to the end. Names may contain hyphens, so subtraction needs spaces. Symbols are declared by `one of`; an undefined name is reported.
+
+### Open questions
+
+- `tic-tac-toe.play` preserves validity, but the checker reports it `unresolved` because `List` is unbounded. `Match` is not yet executable for the same reason. Both need symbolic proof by induction.
+- The foundation concepts (`Grid`, `Set`, `List`, `Count`, ranges) are defined only by the interpreter's code.
+- The long form of a change (`- replace:`), observations, triggers and named priority orderings are not implemented.
