@@ -195,3 +195,34 @@ Two obligations were added to every specification: `valid` applies to every valu
 - `count` and `those` over a directory are beyond the solver.
 - A counterexample shows only the directory members that the specification looked at or the solver chose.
 - No second method checks the solver here, as enumeration did for the game.
+
+## 2026-12-31 — Realization
+
+### Agreed direction
+
+The user said to go ahead with realization, the last item of the order agreed on 2026-12-20. No decision of this or any earlier entry has been commented on individually. All remain proposals.
+
+### What was built
+
+[Realization](examples/realization.md) answers what a realization must be shown to satisfy, with two realizations in `examples/realizations/`: tic-tac-toe as two bit masks changed in place, and the user directory in SQLite. `llment/realize.py` runs a specification and a realization on the same inputs and compares them. `python -m llment conform SPEC REALIZATION` reports the result, and `python -m llment contract SPEC` prints what a realizer is handed.
+
+The game's realization is proved to agree on every valid game, and the unbounded parts (`Match`, `play`, the whole user directory) are checked on generated cases. The check found a real fault in the SQLite realization as first written: a rejected `register` rolled back rows that `represent` had not committed.
+
+### Working proposals
+
+Decisions 27 to 32 in the document:
+
+- A realization is shown to agree with the specification. Claims are not asked of it: they were proved of the specification and hold of anything that agrees with it.
+- A representation is any host type with `abstract`, which is its whole meaning, and `represent`. `abstract` must undo `represent`.
+- Agreement for a transition is four things: it accepts and rejects as specified, naming the same conditions; its outputs are those specified; it leaves the rest as it was; it reports the observations specified.
+- A realization answers only for valid inputs that meet `requires`. A representation may rely on validity, as the game's does by not storing the turn.
+- The binding is a table kept with the realization. The specification does not mention it.
+- The verdict words are kept: `proved` where every valid input was tried, `checked` where generated ones were. A guard compares calls in use.
+
+### Open questions
+
+- Proving agreement where inputs have no bound. It needs the realization's code to be read by something that reasons about it.
+- What generated cases miss. The solver could supply an input for each region the specification distinguishes.
+- Whether a realization must name every failed condition or may stop at the first.
+- A host other than Python, and representation commitments stated in a specification.
+- What to do with invalid data once a guard has detected it.

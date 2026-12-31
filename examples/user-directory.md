@@ -450,4 +450,4 @@ Open, from this domain:
 - **Unordered legality.** Each legality condition must apply on its own. A condition about `directory.<who>.age` would have to repeat `directory.<who> ≠ Nil and`. Letting later conditions rely on earlier ones would make their order meaningful.
 - **Establishing an output.** `changes: user: …` reads oddly for something that changes nothing. A section of its own may be clearer.
 - **Counting.** `count` and `those` over a directory are not supported by the solver, so nothing can yet be said about how many users a tenant has.
-- **What a realization must be shown to satisfy**, as before.
+- **What a realization must be shown to satisfy** is taken up in [realization](realization.md).

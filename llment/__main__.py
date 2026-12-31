@@ -3,12 +3,15 @@
     python -m llment check   FILE [--solver]
     python -m llment explain FILE CONCEPT EXAMPLE
     python -m llment effect  FILE CONCEPT [RULE]
+    python -m llment conform  FILE REALIZATION [--cases N] [--seed N]
+    python -m llment contract FILE
 """
 import sys
 from textwrap import indent
 
 from .check import check, effect, show_env, trace
 from .core import Program
+from .realize import Realization, contract
 from .syntax import SpecError
 
 
@@ -16,8 +19,7 @@ def n(count):
     return f"{count:,}"
 
 
-def cmd_check(program, engine="auto"):
-    results = check(program, engine=engine)
+def report(results):
     current = None
     for r in results:
         if r.concept != current:
@@ -34,6 +36,19 @@ def cmd_check(program, engine="auto"):
         counts[r.verdict] = counts.get(r.verdict, 0) + 1
     print("\n" + ", ".join(f"{counts[v]} {v}" for v in ("proved", "checked", "unresolved", "failed") if v in counts))
     return 1 if counts.get("failed") else 0
+
+
+def cmd_check(program, engine="auto"):
+    return report(check(program, engine=engine))
+
+
+def cmd_conform(program, path, **options):
+    realization = Realization.from_file(program, path, **options)
+    status = report(realization.check())
+    missing = realization.unrealized()
+    if missing:
+        print("not realized: " + ", ".join(missing))
+    return status
 
 
 def cmd_explain(program, concept, example):
@@ -130,7 +145,13 @@ def main(argv):
     if "--solver" in argv:
         argv = [a for a in argv if a != "--solver"]
         engine = "solver"
-    if len(argv) < 2 or argv[0] not in ("check", "explain", "effect"):
+    options = {}
+    for flag, key in (("--cases", "cases"), ("--seed", "seed")):
+        if flag in argv:
+            i = argv.index(flag)
+            options[key] = int(argv[i + 1])
+            del argv[i:i + 2]
+    if len(argv) < 2 or argv[0] not in ("check", "explain", "effect", "conform", "contract"):
         print(__doc__.strip())
         return 2
     try:
@@ -139,6 +160,11 @@ def main(argv):
             return cmd_check(program, engine)
         if argv[0] == "explain":
             return cmd_explain(program, argv[2], argv[3])
+        if argv[0] == "conform":
+            return cmd_conform(program, argv[2], **options)
+        if argv[0] == "contract":
+            print(contract(program))
+            return 0
         return cmd_effect(program, *argv[2:4])
     except SpecError as e:
         print(f"{argv[1]}: {e}", file=sys.stderr)

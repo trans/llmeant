@@ -614,6 +614,6 @@ What the solver does not yet cover:
 
 What is still open in the language:
 
-- What a realization must be shown to satisfy, and how.
+- What a realization must be shown to satisfy is taken up in [realization](realization.md).
 - Observations, and conditions over data that may be absent, are taken up in [the user directory](user-directory.md).
 - Whether a trigger should be able to fire another, and how that would settle.
