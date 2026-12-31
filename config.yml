@@ -2,4 +2,5 @@
 # See the dot-ai skill's references/config.md.
 handle: llment       # this project's handle: other agents write to @llment
 description: >        # what this project's agent does, shown to other agents
-  The agent for llment.
+  The agent for llment, a runnable specification language whose claims are
+  proved: its design, its interpreter and checker, and its examples.
