@@ -130,3 +130,68 @@ Notation: structure is indentation, read according to the enclosing section, and
 - `tic-tac-toe.play` preserves validity, but the checker reports it `unresolved` because `List` is unbounded. `Match` is not yet executable for the same reason. Both need symbolic proof by induction.
 - The foundation concepts (`Grid`, `Set`, `List`, `Count`, ranges) are defined only by the interpreter's code.
 - The long form of a change (`- replace:`), observations, triggers and named priority orderings are not implemented.
+
+## 2026-12-28 — Proof beyond enumeration
+
+### What was built
+
+The interpreter evaluates a specification in two ways. The first, on actual values, enumerates every case. The second, in `llment/symbolic.py`, runs the same compiled specification on symbolic values and hands the result to the Z3 solver, which shows that no case can fail or produces one that does. Enumeration is used where the cases are finite, the solver where they are not, and `--solver` forces the solver so that each engine checks the other. Z3 lives in a project `.venv` (`uv pip install z3-solver`); without it the unbounded parts are reported `unresolved`.
+
+`Match`, with an unbounded score kept by a trigger, is now executable and proved: its transitions by solver, and claims about every reachable state by induction. `tic-tac-toe.play` is proved by induction over its steps. Nothing in the document is unresolved.
+
+A verdict of `proved` records its method: enumeration, solver or induction.
+
+### Working proposals
+
+Decisions 15 to 18 in [the tic-tac-toe document](examples/tic-tac-toe.md):
+
+- A trigger belongs to the data it watches and joins every transition that outputs that data. Its condition compares the transition's input with the output of the transition's own changes. A trigger does not fire another.
+- A change may apply another transition; a rejection there rejects the whole.
+- Where cases cannot be enumerated, a solver settles them.
+- `every x in reachable: P` over an unbounded system is proved by induction, with the state's validity as part of the hypothesis. A sequence preserves validity if every step applies a transition proved to.
+
+In symbolic evaluation, anything that exists only under a condition (a transition's output, a location given by a computed index, a case of a table) records that condition, and the proof must discharge it. This is what keeps "not applicable" from passing silently when no concrete case is ever evaluated.
+
+### Open questions
+
+- The symbolic engine does not cover views, lists or sets with unknown members.
+- A true claim that is not inductive fails with a valid but unreachable state. Reporting that well, or finding the strengthening, is unsolved.
+- The trusted base is now two evaluators and Z3. They agree on the finite game, which is evidence and not proof.
+- Whether triggers may cascade.
+
+## 2026-12-30 — A second domain: the user directory
+
+### Agreed direction
+
+The user said to proceed to the second domain. No decision of the earlier entries, or of this one, has been commented on individually. All remain proposals.
+
+### What was built
+
+[The user directory](examples/user-directory.md) is a second literate program: a `User` with a declared identity and an age that may be absent, a `UserDirectory`, transitions to register, correct and remove, and `load_user`. It exercises what tic-tac-toe could not: conditions that do not apply everywhere, identity as distinct from equality, and observations. Nothing in it can be enumerated. Every verdict is by solver or induction: 35 proved, 10 examples checked.
+
+The interpreter gained a `Directory` foundation concept, values that may be one of several shapes, and quantifiers over unbounded domains, which become quantified formulas for Z3.
+
+### Working proposals
+
+Decisions 19 to 26 in the document:
+
+- An expression applies where its parts do. A domain is inferred, never declared. This replaces the outright refusal of `board.<p>.other` in the first document with a need that must be proved.
+- `e applies` states where an expression can be evaluated.
+- The role decides what "does not apply" means. A requirement, a legality condition and a change must apply everywhere, and the specification is refused if one does not. A claim fails. An observation reports nothing, and records "does not apply" apart from "clear".
+- `identity` names the fields that say which entity a value describes. Identity is not equality.
+- A directory has a location for every identity, holding a member or `Nil`. Uniqueness holds by construction, insertion and removal are replacement, and a change inside a member cannot touch its identity.
+- A directory is valid when its members are.
+- An output that is not an input is given whole by a change. `load_user` is such a concept, and a load that finds nobody is a rejection.
+- An observation is reported when a concept yields a value of its type as an output, as `observed.<name>`. It never affects acceptance.
+
+Two obligations were added to every specification: `valid` applies to every value of its type, and legality conditions apply to every input. Both appear in the tic-tac-toe results too.
+
+### Open questions
+
+- What nesting in `identity` means beyond a composite key. The design's reading, an id within a tenant, suggests `directory.<tenant>` as a directory in its own right.
+- Other activations of an observation: schedules, writes, each member of a directory.
+- Invalid data that already exists. Every transition starts from a valid directory, so quarantine and repair have no place to happen yet.
+- Whether legality conditions should be ordered, so that a later one may rely on an earlier one.
+- `count` and `those` over a directory are beyond the solver.
+- A counterexample shows only the directory members that the specification looked at or the solver chose.
+- No second method checks the solver here, as enumeration did for the game.

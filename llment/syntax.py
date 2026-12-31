@@ -13,10 +13,11 @@ Expressions, loosest binding first:
     a and b
     not a
     a = b   a ≠ b   a < b   a <= b   a > b   a >= b   a in s
+    a applies                                  a can be evaluated here
     a .. b
     a + b   a - b                              spaces are required
     a.name   a.<index>   f(args)
-    name   123   true   false   (expression)
+    name   123   true   false   (expression)   (a, b)
 """
 import re
 
@@ -152,7 +153,7 @@ def parse_source(text, markdown=False):
 # --- expressions ---------------------------------------------------------
 
 BINDERS = ("every", "some", "no", "count", "those", "for")
-KEYWORDS = set(BINDERS) | {"in", "and", "or", "not", "implies", "iff", "true", "false"}
+KEYWORDS = set(BINDERS) | {"in", "and", "or", "not", "implies", "iff", "true", "false", "applies"}
 COMPARE = {"=", "≠", "!=", "<", "<=", ">", ">=", "in"}
 
 _TOKEN = re.compile(
@@ -268,6 +269,9 @@ class Parser:
 
     def comparison(self):
         left = self.range()
+        if self.peek() == ("id", "applies"):
+            self.take()
+            return ("applies", left)
         if self.at(*COMPARE):
             op = self.take()
             return ("bin", "≠" if op == "!=" else op, left, self.range())
@@ -329,9 +333,12 @@ class Parser:
             return ("name", text)
         if self.at("("):
             self.take()
-            e = self.expr()
+            items = [self.expr()]
+            while self.at(","):
+                self.take()
+                items.append(self.expr())
             self.take(")")
-            return e
+            return items[0] if len(items) == 1 else ("record", items)
         self.fail("expected a value")
 
 

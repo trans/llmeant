@@ -4,12 +4,13 @@ Values are plain immutable Python data: symbols are strings, records and
 grids are tuples, sets are frozensets, lists are tuples. A value does not
 carry its type; the specification's declarations do.
 
-`Grid`, `Set`, `List`, `Bool`, `Count` and integer ranges are foundation
-concepts. Their meaning is this file, which is the trusted part.
+`Grid`, `Directory`, `Set`, `List`, `Bool`, `Count` and integer ranges are
+foundation concepts. Their meaning is this file, which is the trusted part.
 """
 import re
 from itertools import product
 from textwrap import indent
+from types import SimpleNamespace
 
 from .syntax import Node, SpecError, Unresolved, chain, parse_expr, parse_source, split_top
 
@@ -19,6 +20,10 @@ _MISSING = object()
 
 class Unbounded(SpecError):
     """A domain that cannot be enumerated."""
+
+
+class Unsupported(SpecError):
+    """Something this engine cannot evaluate."""
 
 
 class Inapplicable(Exception):
@@ -111,6 +116,10 @@ class EnumT(Type):
 
     def show(self, v):
         return v
+
+
+NILT = EnumT((NIL,))
+NILT.label = NIL
 
 
 class RangeT(IntT):
@@ -209,6 +218,75 @@ class GridT(Type):
         return cells
 
 
+class MapT(GridT):
+    """`Key -> Value`: a value for every key. A grid is a map from positions."""
+    def __init__(self, keys, value):
+        GridT.__init__(self, keys, value)
+        self.shape = None
+        self.label = f"{keys} -> {value}"
+
+    def show(self, v):
+        return "\n".join(f"{self.positions.show(k)}: {self.cell.show(v[i])}" for k, i in self.index.items())
+
+    def read(self, node):
+        given = {}
+        for c in node.children:
+            if c.key is None or c.value is None:
+                raise SpecError("an entry is written 'key: value'", c.line)
+            given[c.key] = c
+        missing = [self.positions.show(k) for k in self.index if self.positions.show(k) not in given]
+        if missing or len(given) != self.size:
+            raise SpecError(f"expected an entry for each of {', '.join(self.positions.show(k) for k in self.index)}", node.line)
+        return tuple(given[self.positions.show(k)] for k in self.index)
+
+
+class DirT(Type):
+    """`Directory of T`: a location for every identity a T can have, holding
+    the member with that identity, or Nil. So no two members share one."""
+    scalar = False
+
+    def __init__(self, elem):
+        owner = elem.concept
+        self.elem = elem
+        self.key = owner.identity_type
+        self.ids = [elem.names.index(n) for n in owner.identity_fields]
+        self.cell = UnionT([elem, NILT])
+        self.label = f"Directory of {elem}"
+
+    def key_of(self, member):
+        if len(self.ids) == 1:
+            return member[self.ids[0]]
+        return tuple(member[i] for i in self.ids)
+
+    def key_parts(self, key):
+        return (key,) if len(self.ids) == 1 else key
+
+    def contains(self, v):
+        return (isinstance(v, frozenset) and all(self.elem.contains(m) for m in v)
+                and len({self.key_of(m) for m in v}) == len(v))
+
+    def lookup(self, d, key):
+        for m in d:
+            if self.key_of(m) == key:
+                return m
+        return NIL
+
+    def show(self, v):
+        return "\n".join(sorted(self.elem.show(m) for m in v)) or "(empty)"
+
+
+class TypeDomain:
+    """Every value of a type, as a collection to range over or test."""
+    def __init__(self, t):
+        self.t = t
+
+    def __iter__(self):
+        return iter(self.t.all())
+
+    def __contains__(self, v):
+        return self.t.contains(v)
+
+
 class SetT(Type):
     scalar = False
 
@@ -260,7 +338,7 @@ def show_fields(triples):
     out = []
     for name, t, x in triples:
         s = t.show(x)
-        block = "\n" in s or isinstance(t, GridT) or (isinstance(t, RecordT) and not t.compact)
+        block = "\n" in s or isinstance(t, (GridT, DirT)) or (isinstance(t, RecordT) and not t.compact)
         out.append(f"{name}:\n{indent(s, '  ')}" if block else f"{name}: {s}")
     return "\n".join(out)
 
@@ -295,20 +373,151 @@ def join(types):
 # --- scopes --------------------------------------------------------------
 
 class Scope:
-    def __init__(self, vars=None, self_concept=None, examples_of=None, line=None):
+    def __init__(self, vars=None, self_concept=None, examples_of=None, line=None, alg=None):
         self.vars = dict(vars or {})
         self.self_concept = self_concept
         self.examples_of = examples_of
         self.line = line
+        self.alg = alg or CONCRETE
 
     def child(self, name, type):
-        s = Scope(self.vars, self.self_concept, self.examples_of, self.line)
+        s = Scope(self.vars, self.self_concept, self.examples_of, self.line, self.alg)
         s.vars[name] = type
         return s
 
     def at(self, line):
-        s = Scope(self.vars, self.self_concept, self.examples_of, line)
-        return s
+        return Scope(self.vars, self.self_concept, self.examples_of, line, self.alg)
+
+
+class Concrete:
+    """Evaluation on actual values. The other engine is symbolic.Symbolic."""
+    name = "enumeration"
+
+    def not_(self, f):
+        return lambda env: not f(env)
+
+    def logic(self, op, a, b):
+        if op == "and":
+            return lambda env: a(env) and b(env)
+        if op == "or":
+            return lambda env: a(env) or b(env)
+        if op == "implies":
+            return lambda env: (not a(env)) or b(env)
+        return lambda env: a(env) == b(env)
+
+    def equal(self, a, b, negate=False):
+        if negate:
+            return lambda env: a(env) != b(env)
+        return lambda env: a(env) == b(env)
+
+    def contains(self, a, b):
+        return lambda env: a(env) in b(env)
+
+    def struct(self, fn, name):
+        def get(env):
+            try:
+                return fn(env)[name]
+            except KeyError:
+                raise Inapplicable(f"there is no {name} here")
+        return get
+
+    def grid(self, fn, arg, t):
+        index = t.index
+
+        def cell(env):
+            try:
+                return fn(env)[index[arg(env)]]
+            except KeyError:
+                raise Inapplicable("not a location of this structure")
+        return cell
+
+    def fact(self, owner, name, fn, arg=None):
+        if arg is None:
+            return lambda env: owner.eval_fact(name, fn(env))
+        return lambda env: owner.eval_fact(name, fn(env), arg(env))
+
+    def case(self, table, label):
+        def case(env):
+            try:
+                return table[env["self"]]
+            except KeyError:
+                raise Inapplicable(f"{label} has no case for {env['self']}")
+        return case
+
+    def lookup(self, fn, arg, t):
+        def member(env):
+            key = arg(env)
+            if not t.key.contains(key):
+                raise Inapplicable("not a location of this structure")
+            return t.lookup(fn(env), key)
+        return member
+
+    def narrow(self, fn, part, why):
+        """The value, where it is a `part`; elsewhere the expression does not apply."""
+        def get(env):
+            v = fn(env)
+            if not part.contains(v):
+                raise Inapplicable(f"{v if isinstance(v, (str, int)) else 'the value'} {why}")
+            return v
+        return get
+
+    def applies(self, fn):
+        def test(env):
+            try:
+                fn(env)
+            except Inapplicable:
+                return False
+            return True
+        return test
+
+    def apply(self, c, args):
+        return lambda env: c.run({n: f(env) for n, f in args})
+
+    def quant(self, kind, var, dom, test):
+        def matching(env):
+            old = env.get(var, _MISSING)
+            try:
+                for v in dom(env):
+                    env[var] = v
+                    if test(env):
+                        yield v
+            finally:
+                if old is _MISSING:
+                    env.pop(var, None)
+                else:
+                    env[var] = old
+
+        def falsified(env):
+            old = env.get(var, _MISSING)
+            try:
+                for v in dom(env):
+                    env[var] = v
+                    if not test(env):
+                        return True
+                return False
+            finally:
+                if old is _MISSING:
+                    env.pop(var, None)
+                else:
+                    env[var] = old
+
+        def satisfied(env):
+            for _ in matching(env):
+                return True
+            return False
+
+        if kind == "every":
+            return lambda env: not falsified(env)
+        if kind == "some":
+            return satisfied
+        if kind == "no":
+            return lambda env: not satisfied(env)
+        if kind == "count":
+            return lambda env: sum(1 for _ in matching(env))
+        return lambda env: frozenset(matching(env))
+
+
+CONCRETE = Concrete()
 
 
 def const(v):
@@ -318,7 +527,8 @@ def const(v):
 # --- the program ---------------------------------------------------------
 
 SECTIONS = {
-    "data": {"one of", "is", "fields", "values", "constants", "derived", "valid", "claims"},
+    "data": {"one of", "is", "fields", "identity", "values", "constants", "derived", "valid",
+             "observations", "triggers", "claims"},
     "transition": {"inputs", "requires", "legal", "changes", "outputs", "claims", "examples"},
     "sequence": {"inputs", "requires", "sequence", "outputs", "claims", "examples"},
     "view": {"inputs", "requires", "establishes", "rules", "claims", "examples"},
@@ -371,6 +581,9 @@ class Program:
 
     def type_expr(self, text, line=None):
         text = text.strip()
+        if " -> " in text:
+            keys, value = text.split(" -> ", 1)
+            return MapT(self.type_expr(keys, line), self.type_expr(value, line))
         parts = re.split(r"\s+or\s+", text)
         if len(parts) > 1:
             return UnionT([self.type_expr(p, line) for p in parts])
@@ -388,9 +601,9 @@ class Program:
         if text == "Count":
             return COUNT
         if text == NIL:
-            t = EnumT((NIL,))
-            t.label = NIL
-            return t
+            return NILT
+        if text.endswith(".identity") and text[:-9] in self.concepts:
+            return self.concepts[text[:-9]].identity_type
         if text in self.concepts:
             return self.concepts[text].type
         raise Unresolved(f"{text} is not defined", line)
@@ -402,6 +615,16 @@ class Program:
         if node.value is None:
             if not node.children:
                 raise SpecError(f"'{node.key}' has no value", node.line)
+            if isinstance(t, MapT):
+                return tuple(self.read(c, t.cell, scope) for c in t.read(node))
+            if isinstance(t, DirT):
+                for c in node.children:
+                    if not c.text.startswith("- "):
+                        raise SpecError("a member is written '- value'", c.line)
+                v = frozenset(self.read_text(c.text[2:], t.elem, scope, c.line) for c in node.children)
+                if not t.contains(v):
+                    raise SpecError(f"two of these have the same identity, so they are not a {t}", node.line)
+                return v
             if isinstance(t, GridT):
                 return t.read(node)
             fields = t.fields if isinstance(t, RecordT) else list(getattr(t, "fields", {}).items())
@@ -424,6 +647,8 @@ class Program:
             v = tuple(self.read_text(p, ft, scope, line) for p, (_, ft) in zip(split_top(text[1:-1]), t.fields))
         elif isinstance(t, ListT) and text.startswith("["):
             v = tuple(self.read_text(p, t.elem, scope, line) for p in split_top(text[1:-1]))
+        elif isinstance(t, DirT) and text.startswith("["):
+            v = frozenset(self.read_text(p, t.elem, scope, line) for p in split_top(text[1:-1]))
         else:
             v = self.compile_text(text, scope, line)[0]({})
         if not t.contains(v):
@@ -478,7 +703,7 @@ class Program:
             me = (lambda env: env["self"]), c.type
             if isinstance(c.type, RecordT) and name in c.type.names:
                 return self.member(me, name, scope)
-            if c.has_fact(name):
+            if c.has_fact(name) or (name == "identity" and c.identity_fields):
                 return self.member(me, name, scope)
         c = scope.examples_of
         if c is not None and name in c.example_nodes:
@@ -489,8 +714,11 @@ class Program:
         """What `Concept` or `Concept.name` denotes; returns it and the unused path."""
         if not rest:
             t = c.type
-            return ((lambda env: t.all()), SetT(t)), rest
+            return (const(TypeDomain(t)), SetT(t)), rest
         name = rest[0]
+        if name == "identity" and c.kind == "data" and c.identity_fields:
+            t = c.identity_type
+            return (const(TypeDomain(t)), SetT(t)), rest[1:]
         if name in c.named:
             v, t = c.named_value(name)
             return (const(v), t), rest[1:]
@@ -507,19 +735,30 @@ class Program:
             i = t.names.index(name)
             return (lambda env: fn(env)[i]), t.fields[i][1]
         if isinstance(t, StructT) and name in t.fields:
-            def get(env):
-                try:
-                    return fn(env)[name]
-                except KeyError:
-                    raise Inapplicable(f"there is no {name} here")
-            return get, t.fields[name]
+            return scope.alg.struct(fn, name), t.fields[name]
+        if isinstance(t, RecordT) and name == "identity" and t.concept is not None and t.concept.identity_fields:
+            ids = [t.names.index(n) for n in t.concept.identity_fields]
+            if len(ids) == 1:
+                return (lambda env: fn(env)[ids[0]]), t.concept.identity_type
+            return (lambda env: tuple(fn(env)[i] for i in ids)), t.concept.identity_type
         owner = self.fact_owner(t, name)
+        if owner is None and isinstance(t, UnionT):
+            # One part of the union has it: the expression applies only where the value is that part.
+            fits = [p for p in t.parts if self.has_member(p, name)]
+            if len(fits) == 1:
+                return self.member((scope.alg.narrow(fn, fits[0], f"has no {name}"), fits[0]), name, scope)
         if owner is None:
             raise SpecError(f"'{name}' is not defined on {t}", scope.line)
-        d = owner.fact(name)
+        d = owner.fact(name, scope.alg)
         if d["param"]:
             return fn, FamilyT(owner, name)
-        return (lambda env: owner.eval_fact(name, fn(env))), d["type"]
+        return scope.alg.fact(owner, name, fn), d["type"]
+
+    def has_member(self, t, name):
+        if isinstance(t, RecordT) and (name in t.names or (name == "identity" and t.concept is not None
+                                                           and t.concept.identity_fields)):
+            return True
+        return self.fact_owner(t, name) is not None
 
     def fact_owner(self, t, name):
         if t.concept is not None and t.concept.kind == "data" and t.concept.has_fact(name):
@@ -532,17 +771,11 @@ class Program:
         fn, t = self.compile(ast[1], scope)
         arg, _ = self.compile(ast[2], scope)
         if isinstance(t, GridT):
-            index = t.index
-
-            def cell(env):
-                try:
-                    return fn(env)[index[arg(env)]]
-                except KeyError:
-                    raise Inapplicable("not a position of this grid")
-            return cell, t.cell
+            return scope.alg.grid(fn, arg, t), t.cell
+        if isinstance(t, DirT):
+            return scope.alg.lookup(fn, arg, t), t.cell
         if isinstance(t, FamilyT):
-            owner, name = t.owner, t.name
-            return (lambda env: owner.eval_fact(name, fn(env), arg(env))), owner.fact(name)["type"]
+            return scope.alg.fact(t.owner, t.name, fn, arg), t.owner.fact(t.name, scope.alg)["type"]
         raise SpecError(f"{t} has no locations to index", scope.line)
 
     def c_call(self, ast, scope):
@@ -550,11 +783,11 @@ class Program:
         c = self.concepts.get(".".join(segments)) if segments else None
         if c is None or c.kind not in ("transition", "sequence"):
             raise Unresolved(f"{'.'.join(segments or ['this'])} cannot be applied", scope.line)
-        c.prepare()
-        if len(ast[2]) != len(c.inputs):
-            raise SpecError(f"{c.name} takes {len(c.inputs)} inputs", scope.line)
-        args = [(n, self.compile(a, scope)[0]) for (n, _), a in zip(c.inputs, ast[2])]
-        return (lambda env: c.run({n: f(env) for n, f in args})), c.outcome_type
+        inputs, _ = c.signature()
+        if len(ast[2]) != len(inputs):
+            raise SpecError(f"{c.name} takes {len(inputs)} inputs", scope.line)
+        args = [(n, self.compile(a, scope)[0]) for (n, _), a in zip(inputs, ast[2])]
+        return scope.alg.apply(c, args), c.outcome_type
 
     def need_bool(self, t, scope):
         if t is not BOOL and t is not ANY:
@@ -563,7 +796,17 @@ class Program:
     def c_not(self, ast, scope):
         fn, t = self.compile(ast[1], scope)
         self.need_bool(t, scope)
-        return (lambda env: not fn(env)), BOOL
+        return scope.alg.not_(fn), BOOL
+
+    def c_record(self, ast, scope):
+        parts = [self.compile(a, scope) for a in ast[1]]
+        fns = [fn for fn, _ in parts]
+        t = RecordT([(str(i + 1), t) for i, (_, t) in enumerate(parts)])
+        return (lambda env: tuple(fn(env) for fn in fns)), t
+
+    def c_applies(self, ast, scope):
+        fn, _ = self.compile(ast[1], scope)
+        return scope.alg.applies(fn), BOOL
 
     def c_range(self, ast, scope):
         lo, _ = self.compile(ast[1], scope)
@@ -577,25 +820,20 @@ class Program:
         if op in ("and", "or", "implies", "iff"):
             self.need_bool(ta, scope)
             self.need_bool(tb, scope)
-        if op == "and":
-            return (lambda env: a(env) and b(env)), BOOL
-        if op == "or":
-            return (lambda env: a(env) or b(env)), BOOL
-        if op == "implies":
-            return (lambda env: (not a(env)) or b(env)), BOOL
-        if op == "iff":
-            return (lambda env: a(env) == b(env)), BOOL
-        if op == "=":
-            return (lambda env: a(env) == b(env)), BOOL
-        if op == "≠":
-            return (lambda env: a(env) != b(env)), BOOL
+            return scope.alg.logic(op, a, b), BOOL
+        if op in ("=", "≠"):
+            return scope.alg.equal(a, b, negate=op == "≠"), BOOL
         if op == "in":
             if not hasattr(tb, "elem"):
                 raise SpecError(f"{tb} is not a collection", scope.line)
-            return (lambda env: a(env) in b(env)), BOOL
-        for t in (ta, tb):
-            if not isinstance(t, (IntT, AnyT)):
-                raise SpecError(f"'{op}' needs numbers, found {t}", scope.line)
+            return scope.alg.contains(a, b), BOOL
+        def number(fn, t):
+            if isinstance(t, (IntT, AnyT)):
+                return fn
+            if isinstance(t, UnionT) and any(isinstance(p, IntT) for p in t.parts):
+                return scope.alg.narrow(fn, INT, "is not a number")
+            raise SpecError(f"'{op}' needs numbers, found {t}", scope.line)
+        a, b = number(a, ta), number(b, tb)
         if op == "+":
             return (lambda env: a(env) + b(env)), INT
         if op == "-":
@@ -618,48 +856,12 @@ class Program:
             raise SpecError(f"{dt} is not a collection to range over", scope.line)
         test, bt = self.compile(body, scope.child(var, dt.elem))
         self.need_bool(bt, scope)
-
-        def matching(env):
-            old = env.get(var, _MISSING)
-            try:
-                for v in dom(env):
-                    env[var] = v
-                    if test(env):
-                        yield v
-            finally:
-                if old is _MISSING:
-                    env.pop(var, None)
-                else:
-                    env[var] = old
-
-        def falsified(env):
-            old = env.get(var, _MISSING)
-            try:
-                for v in dom(env):
-                    env[var] = v
-                    if not test(env):
-                        return True
-                return False
-            finally:
-                if old is _MISSING:
-                    env.pop(var, None)
-                else:
-                    env[var] = old
-
-        def satisfied(env):
-            for _ in matching(env):
-                return True
-            return False
-
-        if kind == "every":
-            return (lambda env: not falsified(env)), BOOL
-        if kind == "some":
-            return satisfied, BOOL
-        if kind == "no":
-            return (lambda env: not satisfied(env)), BOOL
+        fn = scope.alg.quant(kind, var, dom, test)
         if kind == "count":
-            return (lambda env: sum(1 for _ in matching(env))), INT
-        return (lambda env: frozenset(matching(env))), SetT(dt.elem)
+            return fn, INT
+        if kind == "those":
+            return fn, SetT(dt.elem)
+        return fn, BOOL
 
     def items(self, node, scope):
         """A list of `- expression` lines, where `for x in D: e` gives several."""
@@ -692,7 +894,9 @@ class Concept:
         self._cache = {}
         self._named = {}
         self._examples = {}
-        self._ready = False
+        self._parts = {}
+        self._triggers = {}
+        self._identity = None
 
     def extend(self, node):
         for c in node.children:
@@ -730,6 +934,15 @@ class Concept:
                 t = EnumT(split_top(s["one of"].value))
             elif "fields" in s:
                 t = RecordT([(c.key, P.type_expr(c.value, c.line)) for c in s["fields"].children])
+            elif "is" in s and s["is"].value == "Directory":
+                n = s["is"]
+                of = n.child("of")
+                if of is None:
+                    raise SpecError("a Directory needs 'of'", n.line)
+                elem = P.type_expr(of.value, n.line)
+                if not isinstance(elem, RecordT) or elem.concept is None or not elem.concept.identity_fields:
+                    raise SpecError(f"a Directory holds things that have an identity, and {elem} declares none", n.line)
+                t = DirT(elem)
             elif "is" in s:
                 n = s["is"]
                 if n.value != "Grid":
@@ -745,12 +958,66 @@ class Concept:
         return self._type
 
     @property
+    def identity_fields(self):
+        """The fields that say which entity a value describes, outermost first."""
+        if self._identity is None:
+            node, names = self.sections.get("identity"), []
+
+            def walk(n):
+                for c in n.children:
+                    names.append(c.key or c.text)
+                    walk(c)
+            if node is not None:
+                names += split_top(node.value or "")
+                walk(node)
+                fields = self.type.names if isinstance(self.type, RecordT) else []
+                for name in names:
+                    if name not in fields:
+                        raise SpecError(f"identity names '{name}', which is not a field of {self.name}", node.line)
+            self._identity = names
+        return self._identity
+
+    @property
+    def identity_type(self):
+        if "_idt" not in self.__dict__:
+            fields = [(n, t) for n, t in self.type.fields if n in self.identity_fields]
+            fields.sort(key=lambda f: self.identity_fields.index(f[0]))
+            for n, t in fields:
+                if not t.scalar or isinstance(t, UnionT):
+                    raise SpecError(f"'{n}' cannot be part of an identity: it is {t}", self.sections["identity"].line)
+            if len(fields) == 1:
+                self._idt = fields[0][1]
+            else:
+                self._idt = RecordT(fields)
+                self._idt.label = f"{self.name}.identity"
+        return self._idt
+
+    @property
+    def observations(self):
+        """Conditions that are reported, where they apply and hold, when a value is yielded."""
+        names = []
+        for c in self.entries("observations"):
+            name = c.text[2:].strip() if c.text.startswith("- ") else c.text
+            if name not in self._derived_nodes() or self._derived_nodes()[name][1]:
+                raise SpecError(f"an observation names a condition of {self.name}; '{name}' is not one", c.line)
+            if self.fact(name)["type"] is not BOOL:
+                raise SpecError(f"'{name}' is not a condition", c.line)
+            names.append(name)
+        return names
+
+    @property
     def requirements(self):
         return [c.key for c in self.entries("valid")]
 
     @property
+    def members(self):
+        """The concept whose validity a directory's members must have, if any."""
+        t = self.type if self.describes_values else None
+        return t.elem.concept if isinstance(t, DirT) and t.elem.concept.has_valid else None
+
+    @property
     def has_valid(self):
-        return "valid" in self.sections
+        return "valid" in self.sections or self.members is not None
 
     def _derived_nodes(self):
         if "_dn" not in self.__dict__:
@@ -770,17 +1037,28 @@ class Concept:
     def fact_names(self):
         return list(self._derived_nodes()) + self.requirements
 
-    def fact(self, name):
-        if name not in self._facts:
-            self._facts[name] = self._compile_fact(name)
-        return self._facts[name]
+    def fact(self, name, alg=CONCRETE):
+        if (name, alg) not in self._facts:
+            self._facts[name, alg] = self._compile_fact(name, alg)
+        return self._facts[name, alg]
 
-    def _compile_fact(self, name):
+    def _compile_fact(self, name, alg):
         P = self.program
-        scope = Scope(self_concept=self)
+        scope = Scope(self_concept=self, alg=alg)
         if name == "valid" and name not in self._derived_nodes():
-            fns = [self.fact(n)["fn"] for n in self.requirements]
-            return dict(param=None, fn=lambda env: all(f(env) for f in fns), type=BOOL, table=None)
+            fn = None
+            if self.members is not None:  # a directory is valid only if its members are
+                kind = self.members
+                if alg is CONCRETE:
+                    each = lambda env: kind.eval_fact("valid", env["a member"])
+                else:
+                    inner = kind.fact("valid", alg)["fn"]
+                    each = lambda env: inner({"self": env["a member"]})
+                fn = alg.quant("every", "a member", lambda env: env["self"], each)
+            for n in self.requirements:
+                f = self.fact(n, alg)["fn"]
+                fn = f if fn is None else alg.logic("and", fn, f)
+            return dict(param=None, fn=fn or const(True), type=BOOL, table=None)
         if name in self.requirements:
             node = self.sections["valid"].child(name)
             fn, t = P.compile_text(node.expr_text(), scope, node.line)
@@ -800,13 +1078,7 @@ class Concept:
                 fn, t = P.compile_text(c.value, Scope(), c.line)
                 table[k] = fn({})
                 types.append(t)
-
-            def case(env):
-                try:
-                    return table[env["self"]]
-                except KeyError:
-                    raise Inapplicable(f"{self.name}.{name} has no case for {env['self']}")
-            return dict(param=None, fn=case, type=join(types), table=table)
+            return dict(param=None, fn=alg.case(table, f"{self.name}.{name}"), type=join(types), table=table)
         fn, t = P.compile_text(node.expr_text(), scope, node.line)
         return dict(param=None, fn=fn, type=t, table=None)
 
@@ -843,59 +1115,114 @@ class Concept:
                 self._named[name] = (fn({}), t)
         return self._named[name]
 
+    def triggers(self, alg=CONCRETE):
+        """Changes that join any transition in which a condition becomes true."""
+        if alg not in self._triggers:
+            P, out = self.program, []
+            for node in self.entries("triggers"):
+                scope = Scope(self_concept=self, alg=alg)
+                var, values = None, [None]
+                for c in node.children:
+                    if c.key not in ("for", "when", "changes"):
+                        raise SpecError(f"'{c.key}' is not understood in a trigger", c.line)
+                each = node.child("for")
+                if each is not None:
+                    m = re.match(r"([\w-]+)\s+in\s+(.+)$", each.value or "")
+                    if not m:
+                        raise SpecError("written 'for: name in collection'", each.line)
+                    dom, dt = P.compile_text(m.group(2), Scope(), each.line)
+                    var, values = m.group(1), list(dom({}))
+                    scope = scope.child(var, dt.elem)
+                when = node.child("when")
+                text = when.expr_text() if when is not None else ""
+                if not text.endswith(" becomes true"):
+                    raise SpecError("a trigger needs 'when: condition becomes true'", node.line)
+                cond, t = P.compile_text(text[:-len(" becomes true")], scope, when.line)
+                P.need_bool(t, scope.at(when.line))
+                changes = []
+                for c in (node.child("changes").children if node.child("changes") else []):
+                    _, steps, _ = self._destination(parse_expr(c.key, c.line), c.line, scope, self._own_part)
+                    changes.append((steps, P.compile_text(c.value, scope, c.line)[0], c))
+                out.append(SimpleNamespace(name=node.key, var=var, values=values, cond=cond, changes=changes))
+            self._triggers[alg] = out
+        return self._triggers[alg]
+
+    def _own_part(self, name, line):
+        t = self.type
+        if not isinstance(t, RecordT) or name not in t.names:
+            raise SpecError(f"{self.name} has no component '{name}' to replace", line)
+        i = t.names.index(name)
+        return None, [("f", i, None)], t.fields[i][1]
+
     # behaviour concepts: shared parts
 
+    def signature(self):
+        if "_sig" not in self.__dict__:
+            P = self.program
+            self._sig = tuple([(c.key, P.type_expr(c.value, c.line)) for c in self.entries(section)]
+                              for section in ("inputs", "outputs"))
+        return self._sig
+
+    def parts(self, alg=CONCRETE):
+        """The concept's conditions and changes, compiled for one engine."""
+        if alg in self._parts:
+            return self._parts[alg]
+        P = self.program
+        inputs, outputs = self.signature()
+        part = SimpleNamespace(inputs=inputs, outputs=outputs,
+                               scope=Scope(vars=dict(inputs), examples_of=self, alg=alg))
+        self._parts[alg] = part  # before compiling: a sequence may apply itself
+        try:
+            part.requires = self._conditions("requires", part.scope)
+            if self.kind == "transition":
+                self._build_transition(part, alg)
+            elif alg is not CONCRETE:
+                raise Unsupported(f"a {self.kind} is evaluated only by enumeration", self.node.line)
+            elif self.kind == "sequence":
+                part.steps = [self._step(c, part.scope) for c in self.entries("sequence")]
+            elif self.kind == "view":
+                self._build_view(part)
+        except Exception:
+            del self._parts[alg]
+            raise
+        return part
+
     def prepare(self):
-        if self._ready:
-            return
-        P, s = self.program, self.sections
+        self.__dict__.update(vars(self.parts()))
 
-        def typed(section):
-            return [(c.key, P.type_expr(c.value, c.line)) for c in self.entries(section)]
-
-        self.inputs = typed("inputs")
-        self.outputs = typed("outputs")
-        self.scope = Scope(vars=dict(self.inputs), examples_of=self)
-        self.requires = self._conditions("requires")
-        if self.kind == "transition":
-            self._prepare_transition()
-        elif self.kind == "sequence":
-            self._ready = True  # a sequence may apply itself or later concepts
-            self.steps = [self._step(c, self.scope) for c in self.entries("sequence")]
-        elif self.kind == "view":
-            self._prepare_view()
-        self._ready = True
-
-    def _conditions(self, section):
+    def _conditions(self, section, scope):
         P, out = self.program, []
         for c in self.entries(section):
             if c.key is None:
                 raise SpecError(f"a condition under '{section}' needs a name", c.line)
-            fn, t = P.compile_text(c.expr_text(), self.scope, c.line)
-            P.need_bool(t, self.scope.at(c.line))
+            fn, t = P.compile_text(c.expr_text(), scope, c.line)
+            P.need_bool(t, scope.at(c.line))
             out.append((c.key, fn))
         return out
 
     @property
     def outcome_type(self):
         if "_ot" not in self.__dict__:
-            P = self.program
-            outs = [(c.key, P.type_expr(c.value, c.line)) for c in self.entries("outputs")]
+            outs = self.signature()[1]
             fields = {"accepted": BOOL, "rejected": BOOL, "output": StructT(outs)}
+            if self.kind == "transition":
+                fields["observed"] = StructT({o: BOOL for _, _, o in self.observing()})
             fields.update(outs)
             self._ot = StructT(fields)
         return self._ot
 
-    def claim_scope(self):
-        self.prepare()
+    def claim_scope(self, alg=CONCRETE):
         if self.kind == "data":
-            return Scope(self_concept=self)
+            return Scope(self_concept=self, alg=alg)
         if self.kind == "system":
-            return Scope()
-        vars = dict(self.inputs)
+            return Scope(alg=alg)
+        inputs, outputs = self.signature()
+        vars = dict(inputs)
         if self.kind in ("transition", "sequence"):
-            vars.update(accepted=BOOL, rejected=BOOL, output=StructT(self.outputs))
-        return Scope(vars=vars, examples_of=self)
+            vars.update(accepted=BOOL, rejected=BOOL, output=StructT(outputs))
+            if self.kind == "transition":
+                vars["observed"] = StructT({o: BOOL for _, _, o in self.observing()})
+        return Scope(vars=vars, examples_of=self, alg=alg)
 
     def cases(self):
         """Every combination of inputs that meets `requires`."""
@@ -918,75 +1245,159 @@ class Concept:
 
     # transitions
 
-    def _prepare_transition(self):
+    def _build_transition(self, part, alg):
         P = self.program
-        self.legal = self._conditions("legal")
-        self.changes = []
+        ins, outs = dict(part.inputs), dict(part.outputs)
+
+        def root(name, line):
+            if name not in outs:
+                raise SpecError(f"'{name}' is not a state this transition outputs", line)
+            return name, [], outs[name]
+
+        part.legal = self._conditions("legal", part.scope)
+        part.changes = []
         for c in self.entries("changes"):
             if c.key is None or c.value is None:
                 raise SpecError("a change is written 'destination: value'", c.line)
-            root, steps, _ = self._destination(parse_expr(c.key, c.line), c.line)
-            fn, _ = P.compile_text(c.value, self.scope, c.line)
-            self.changes.append((root, steps, fn, c))
-        ins = dict(self.inputs)
-        for name, t in self.outputs:
-            if name not in ins:
-                raise SpecError(f"output '{name}' is not an input, so nothing establishes it", self.node.line)
+            name, steps, _ = self._destination(parse_expr(c.key, c.line), c.line, part.scope, root)
+            fn, vt = P.compile_text(c.value, part.scope, c.line)
+            applied = isinstance(vt, StructT) and "accepted" in vt.fields
+            if applied and len(vt.fields["output"].fields) != 1:
+                raise SpecError("a transition applied in a change must have one output", c.line)
+            part.changes.append((name, steps, fn, c, applied))
+        for name in outs:
+            if name not in ins and not any(root == name and not steps for root, steps, *_ in part.changes):
+                raise SpecError(f"output '{name}' is not an input, and no change gives it whole", self.node.line)
+        part.triggers = [(n, t.concept.triggers(alg)) for n, t in part.outputs
+                         if n in ins and t.concept is not None and t.concept.entries("triggers")]
 
-    def _destination(self, ast, line):
+    def _destination(self, ast, line, scope, root):
+        """(root, steps, type) for a path such as game.board.<position>."""
         P = self.program
         if ast[0] == "name":
-            outs = dict(self.outputs)
-            if ast[1] not in outs or ast[1] not in dict(self.inputs):
-                raise SpecError(f"'{ast[1]}' is not a state this transition outputs", line)
-            return ast[1], [], outs[ast[1]]
+            return root(ast[1], line)
         if ast[0] == "field":
-            root, steps, t = self._destination(ast[1], line)
+            name, steps, t = self._destination(ast[1], line, scope, root)
+            if isinstance(t, UnionT):
+                # A location inside one part of a union exists only where the value is that part.
+                fits = [p for p in t.parts if isinstance(p, RecordT) and ast[2] in p.names]
+                if len(fits) == 1:
+                    t, steps = fits[0], steps + [("n", fits[0], None)]
             if not isinstance(t, RecordT) or ast[2] not in t.names:
                 raise SpecError(f"{t} has no component '{ast[2]}' to replace", line)
+            if (any(kind == "d" for kind, _, _ in steps) and t.concept is not None
+                    and ast[2] in t.concept.identity_fields):
+                raise SpecError(f"'{ast[2]}' is part of the identity of {t}: "
+                                "a change inside a directory cannot make one member another", line)
             i = t.names.index(ast[2])
-            return root, steps + [("f", i, None)], t.fields[i][1]
+            return name, steps + [("f", i, None)], t.fields[i][1]
         if ast[0] == "index":
-            root, steps, t = self._destination(ast[1], line)
+            name, steps, t = self._destination(ast[1], line, scope, root)
+            arg, _ = P.compile(ast[2], scope.at(line))
+            if isinstance(t, DirT):
+                return name, steps + [("d", arg, t)], t.cell
             if not isinstance(t, GridT):
                 raise SpecError(f"{t} has no locations to replace", line)
-            arg, _ = P.compile(ast[2], self.scope.at(line))
-            return root, steps + [("i", arg, t)], t.cell
+            return name, steps + [("i", arg, t)], t.cell
         raise SpecError("a destination is a path such as game.board.<position>", line)
 
-    def writes(self, env):
-        """The concrete (root, location, value, source) of each change."""
-        out = []
-        for root, steps, fn, node in self.changes:
-            try:
-                loc = tuple(a if kind == "f" else t.index[a(env)] for kind, a, t in steps)
-            except KeyError:
-                raise Inapplicable(f"'{node.key}' is not a location")
-            out.append((root, loc, fn(env), node))
-        return out
+    @staticmethod
+    def _location(steps, env, node):
+        loc = []
+        for kind, a, t in steps:
+            if kind in ("f", "n"):
+                loc.append((kind, a))
+            elif kind == "d":
+                key = a(env)
+                if not t.key.contains(key):
+                    raise Inapplicable(f"'{node.key}' is not a location")
+                loc.append((kind, key, t))
+            else:
+                try:
+                    loc.append((kind, t.index[a(env)]))
+                except KeyError:
+                    raise Inapplicable(f"'{node.key}' is not a location")
+        return tuple(loc)
 
-    def _run_transition(self, env):
+    def effects(self, env):
+        """(reasons for rejection, writes). A write is (root, location, value, source line, trigger)."""
+        self.prepare()
         failed = tuple(n for n, f in self.legal if not f(env))
         if failed:
+            return failed, []
+        writes, refused = [], []
+        for root, steps, fn, node, applied in self.changes:
+            value = fn(env)
+            if applied:
+                if not value["accepted"]:
+                    refused += [r for r in value["rejected"] if r not in refused]
+                    continue
+                value = next(iter(value["output"].values()))
+            writes.append((root, self._location(steps, env, node), value, node, None))
+        if refused:
+            return tuple(refused), []
+        for name, triggers in self.triggers:
+            before = after = env[name]
+            for root, loc, value, _, _ in writes:
+                if root == name:
+                    after = _put(after, loc, value)
+            for trigger in triggers:
+                for x in trigger.values:
+                    old, new = {"self": before}, {"self": after}
+                    if trigger.var:
+                        old[trigger.var] = new[trigger.var] = x
+                    if not trigger.cond(old) and trigger.cond(new):
+                        for steps, fn, node in trigger.changes:
+                            writes.append((name, self._location(steps, old, node), fn(old), node, trigger.name))
+        return (), writes
+
+    def _run_transition(self, env):
+        failed, writes = self.effects(env)
+        if failed:
             return {"accepted": False, "rejected": failed}
-        writes = self.writes(env)
-        for i, (root, loc, _, node) in enumerate(writes):
-            for root2, loc2, _, node2 in writes[:i]:
+        for i, (root, loc, _, node, _) in enumerate(writes):
+            for root2, loc2, _, node2, _ in writes[:i]:
                 n = min(len(loc), len(loc2))
                 if root == root2 and loc[:n] == loc2[:n]:
                     raise WriteConflict(node2, node)
         out = {}
         for name, t in self.outputs:
-            v = env[name]
-            for root, loc, new, _ in writes:
+            v = env.get(name)
+            for root, loc, new, node, _ in writes:
                 if root == name:
-                    v = _put(v, loc, new)
+                    try:
+                        v = _put(v, loc, new)
+                    except Inapplicable as e:
+                        raise Inapplicable(f"'{node.key}' is not applicable: {e}")
             if not t.contains(v):
                 raise TypeFailure(f"output '{name}' is not a {t}")
             out[name] = v
-        result = {"accepted": True, "rejected": (), "output": out}
+        findings = self.observe(out)
+        result = {"accepted": True, "rejected": (), "output": out, "findings": findings,
+                  "observed": {name: state == "reported" for (_, name), state in findings.items()}}
         result.update(out)
         return result
+
+    def observing(self):
+        """(output, its concept, observation) for every observation an output activates."""
+        if "_obs" not in self.__dict__:
+            found = [(n, t.concept, o) for n, t in self.signature()[1]
+                     if t.concept is not None and t.concept.kind == "data" for o in t.concept.observations]
+            names = [o for _, _, o in found]
+            if len(set(names)) != len(names):
+                raise SpecError(f"two outputs of {self.name} have an observation of the same name", self.node.line)
+            self._obs = found
+        return self._obs
+
+    def observe(self, out):
+        """(output, observation) -> 'reported', 'clear' or 'does not apply'."""
+        findings = {}
+        for name, kind, o in self.observing():
+            try:
+                findings[name, o] = "reported" if kind.eval_fact(o, out[name]) else "clear"
+            except Inapplicable:
+                findings[name, o] = "does not apply"
+        return findings
 
     # sequences
 
@@ -998,7 +1409,7 @@ class Concept:
             if not hasattr(dt, "elem"):
                 raise SpecError(f"{dt} is not a collection to step through", node.line)
             inner = scope.child(m.group(1), dt.elem)
-            return ("for", m.group(1), dom, [self._step(c, inner) for c in node.children])
+            return ("for", m.group(1), dom, [self._step(c, inner) for c in node.children], dt.elem)
         if node.key is None or node.value is None:
             raise SpecError("a step is written 'name: transition(inputs)'", node.line)
         fn, t = P.compile_text(node.value, scope, node.line)
@@ -1038,25 +1449,25 @@ class Concept:
 
     # views
 
-    def _prepare_view(self):
+    def _build_view(self, part):
         P = self.program
-        self.establishes = [(c.key, P.type_expr(c.value, c.line)) for c in self.entries("establishes")]
-        dests = dict(self.establishes)
-        self.rules = []
+        part.establishes = [(c.key, P.type_expr(c.value, c.line)) for c in self.entries("establishes")]
+        dests = dict(part.establishes)
+        part.rules = []
         for r in self.entries("rules"):
             rule = dict(name=r.key, priority=0, when=None, when_text=None, gives=[], line=r.line)
             for c in r.children:
                 if c.key == "priority":
                     rule["priority"] = int(c.value)
                 elif c.key == "when":
-                    fn, t = P.compile_text(c.expr_text(), self.scope, c.line)
-                    P.need_bool(t, self.scope.at(c.line))
+                    fn, t = P.compile_text(c.expr_text(), part.scope, c.line)
+                    P.need_bool(t, part.scope.at(c.line))
                     rule["when"], rule["when_text"] = fn, c.expr_text()
                 elif c.key in dests:
-                    rule["gives"].append((c.key, P.compile_text(c.expr_text(), self.scope, c.line)[0], c.expr_text()))
+                    rule["gives"].append((c.key, P.compile_text(c.expr_text(), part.scope, c.line)[0], c.expr_text()))
                 else:
                     raise SpecError(f"rule '{r.key}' gives '{c.key}', which {self.name} does not establish", c.line)
-            self.rules.append(rule)
+            part.rules.append(rule)
 
     def contributions(self, env):
         """destination -> [(priority, rule name, value)], highest priority first."""
@@ -1094,7 +1505,8 @@ class Concept:
 
     # systems
 
-    def _system(self):
+    def system(self):
+        """(initial state, its type, [(transition, name of its state input)])."""
         if "_sys" not in self.__dict__:
             P, s = self.program, self.sections
             fn, t = P.compile_text(s["initial"].expr_text(), Scope(), s["initial"].line)
@@ -1103,8 +1515,8 @@ class Concept:
                 if name not in P.concepts or P.concepts[name].kind != "transition":
                     raise Unresolved(f"{name} is not a transition", s["transitions"].line)
                 c = P.concepts[name]
-                c.prepare()
-                state = [n for n, it in c.inputs if n in dict(c.outputs) and it is t]
+                inputs, outputs = c.signature()
+                state = [n for n, it in inputs if n in dict(outputs) and it is t]
                 if len(state) != 1:
                     raise SpecError(f"{name} does not take and return one {t}", s["transitions"].line)
                 moves.append((c, state[0]))
@@ -1113,15 +1525,17 @@ class Concept:
 
     @property
     def state_type(self):
-        return self._system()[1]
+        return self.system()[1]
 
     def reachable(self):
         if "_reach" not in self.__dict__:
-            initial, t, moves = self._system()
+            initial, t, moves = self.system()
+            t.all()  # an unbounded state type cannot be explored
             seen, frontier = {initial}, [initial]
             while frontier:
                 state = frontier.pop()
                 for c, state_name in moves:
+                    c.prepare()
                     others = [(n, it.all()) for n, it in c.inputs if n != state_name]
                     for combo in product(*[vs for _, vs in others]):
                         env = dict(zip([n for n, _ in others], combo))
@@ -1143,9 +1557,10 @@ class Concept:
 
     @property
     def example_type(self):
-        self.prepare()
-        out = self.establishes if self.kind == "view" else self.outputs
-        return StructT({"given": StructT(self.inputs), "output": StructT(out)})
+        inputs, outputs = self.signature()
+        if self.kind == "view":
+            outputs = [(c.key, self.program.type_expr(c.value, c.line)) for c in self.entries("establishes")]
+        return StructT({"given": StructT(inputs), "output": StructT(outputs)})
 
     def example(self, name):
         """The inputs an example gives and what the concept makes of them."""
@@ -1173,6 +1588,20 @@ class Concept:
 def _put(value, loc, new):
     if not loc:
         return new
+    step = loc[0]
+    if step[0] == "d":
+        _, key, t = step
+        cell = _put(t.lookup(value, key), loc[1:], new)
+        rest = frozenset(m for m in value if t.key_of(m) != key)
+        if cell == NIL:
+            return rest
+        if not isinstance(cell, tuple) or t.key_of(cell) != key:
+            raise Inapplicable("the value's identity is not the location it is put at")
+        return rest | {cell}
+    if step[0] == "n":
+        if not step[1].contains(value):
+            raise Inapplicable(f"there is no {step[1]} at the location")
+        return _put(value, loc[1:], new)
     items = list(value)
-    items[loc[0]] = _put(value[loc[0]], loc[1:], new)
+    items[step[1]] = _put(value[step[1]], loc[1:], new)
     return tuple(items)

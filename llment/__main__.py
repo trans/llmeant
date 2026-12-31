@@ -1,6 +1,6 @@
 """Command line.
 
-    python -m llment check   FILE
+    python -m llment check   FILE [--solver]
     python -m llment explain FILE CONCEPT EXAMPLE
     python -m llment effect  FILE CONCEPT [RULE]
 """
@@ -16,14 +16,16 @@ def n(count):
     return f"{count:,}"
 
 
-def cmd_check(program):
-    results = check(program)
+def cmd_check(program, engine="auto"):
+    results = check(program, engine=engine)
     current = None
     for r in results:
         if r.concept != current:
             current = r.concept
             print(f"\n{current}")
         cases = f"{n(r.cases)} case{'' if r.cases == 1 else 's'}" if r.cases else ""
+        if r.verdict in ("proved", "failed") and r.method != "enumeration":
+            cases = f"by {r.method}"
         print(f"  {r.verdict:<11}{r.kind:<11}{r.name:<46}{cases:>14}")
         if r.detail:
             print(indent(r.detail, "      "))
@@ -55,11 +57,20 @@ def cmd_explain(program, concept, example):
             print(f"  legal    {name:<16}{'holds' if fn(env) else 'fails'}")
         if record["outcome"]["accepted"]:
             types = dict(c.outputs)
-            for root, loc, value, node in c.writes(env):
-                print(f"  change   {node.key:<28}takes {value}")
+            for root, loc, value, node, trigger in c.effects(env)[1]:
+                source = f"   (trigger {trigger})" if trigger else ""
+                shown = value if isinstance(value, (str, int)) else "the value shown below"
+                if isinstance(value, tuple) and all(isinstance(x, (str, int)) for x in value):
+                    shown = "(" + ", ".join(str(x) for x in value) + ")"
+                print(f"  change   {node.key:<28}takes {shown}{source}")
             print("\n  accepted")
             for name, value in record["outcome"]["output"].items():
                 print(indent(f"{name}:\n{indent(types[name].show(value), '  ')}", "    "))
+            findings = record["outcome"]["findings"]
+            if findings:
+                print()
+            for (name, o), state in findings.items():
+                print(f"  observation  {name + '.' + o:<28}{state}")
         else:
             print("\n  rejected: " + ", ".join(record["outcome"]["rejected"]))
     else:
@@ -115,13 +126,17 @@ def cmd_effect(program, concept, rule=None):
 
 
 def main(argv):
+    engine = "auto"
+    if "--solver" in argv:
+        argv = [a for a in argv if a != "--solver"]
+        engine = "solver"
     if len(argv) < 2 or argv[0] not in ("check", "explain", "effect"):
         print(__doc__.strip())
         return 2
     try:
         program = Program.from_file(argv[1])
         if argv[0] == "check":
-            return cmd_check(program)
+            return cmd_check(program, engine)
         if argv[0] == "explain":
             return cmd_explain(program, argv[2], argv[3])
         return cmd_effect(program, *argv[2:4])
