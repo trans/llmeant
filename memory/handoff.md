@@ -12,8 +12,11 @@ record of what was agreed, proposed and left open.
 
 ## State
 
-`main` is at `1ded7b6`, clean, with no git remote. The order of work the
-user accepted on 2026-12-20 is **finished**:
+`main` is at `1ded7b6`, clean, and pushed to `origin`, the public GitHub
+repository `trans/llmeant` (2026-12-31). The repository is named `llmeant`
+while the directory, package and handle are `llment`: the user has not
+settled on a final name. The order of work the user accepted on 2026-12-20
+is **finished**:
 
 1. Make the specification run: `llment/`, an interpreter and checker (`63ca346`).
 2. Proof beyond enumeration: a second engine over Z3, and induction (`c9bb689`).
